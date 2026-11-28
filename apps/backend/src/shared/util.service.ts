@@ -12,6 +12,7 @@ import {
 } from '../genkit/evaluators';
 import { openAICompatible } from '@genkit-ai/compat-oai';
 import { contextCompression, fallback } from '@genkit-ai/middleware';
+import { startObservation } from '@langfuse/tracing';
 
 @Injectable()
 export class UtilService {
@@ -38,6 +39,17 @@ export class UtilService {
   }
 
   async generateFromAi(text: string) {
+    const rootSpan = startObservation('generate-chat-title', {
+      input: text,
+    });
+    const generationSpan = rootSpan.startObservation(
+      'title-generation',
+      {
+        model: 'gemini-3.5-flash',
+        input: [{ role: 'user', content: text }],
+      },
+      { asType: 'generation' },
+    );
     const fallbackModel = modelRef({
       name: process.env.AI_MODEL.split(',')[0] || 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
     });
@@ -70,6 +82,15 @@ export class UtilService {
         })
       ],
     });
+    generationSpan.update({
+      output: response.text,
+      usageDetails: {
+        input: response.usage?.inputTokens ?? 0,
+        output: response.usage?.outputTokens ?? 0,
+      },
+    });
+    generationSpan.end();
+    rootSpan.update({ output: response.text }).end();
     return response.text;
   }
 
@@ -82,7 +103,7 @@ export class UtilService {
   }
 
   async runEvalSuite() {
-    const testChatId = 'cmrqj6a5j00007wek69e0on4c'; // Chat ID with uploaded document reference
+    const testChatId = 'cmx0jutmt000001pomffpkngj'; // Chat ID with uploaded document reference
     const datasetPath = path.join(__dirname, 'assets', 'datasets', 'ddia.json');
     if (!fs.existsSync(datasetPath)) {
       console.error(

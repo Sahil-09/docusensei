@@ -6,6 +6,7 @@ import { PDFParse } from 'pdf-parse';
 import { PrismaClient } from '../../generated/prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg'; // Direct import
 import { openAICompatible, } from '@genkit-ai/compat-oai';
+import { startObservation } from '@langfuse/tracing';
 
 const prisma = new PrismaClient({
   adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }),
@@ -64,6 +65,10 @@ export const indexData = ai.defineFlow(
     }),
   },
   async (input) => {
+    const rootSpan = startObservation('index-document', {
+      input: { docId: input.docId, fileName: input.file.originalname },
+      metadata: { feature: 'document-indexing' },
+    });
     try {
       // Read the pdf
       const pdfTxt = await ai.run('extract-text', () =>
@@ -118,11 +123,18 @@ export const indexData = ai.defineFlow(
           processingStatus: 'COMPLETED',
         },
       });
+      rootSpan.update({ output: { documentsIndexed: documents.length } }).end();
       return {
         success: true,
         documentsIndexed: documents.length,
       };
     } catch (err) {
+      rootSpan
+        .update({
+          level: 'ERROR',
+          statusMessage: err instanceof Error ? err.message : String(err),
+        })
+        .end();
       // For unexpected errors that throw exceptions
       await prisma.document.update({
         where: { id: input.docId },

@@ -98,7 +98,17 @@ STORAGE_TYPE=local
 
 # Embedding Model
 EMBEDDING_MODEL=text-embedding-004
+
+# Langfuse (LLM tracing)
+LANGFUSE_PUBLIC_KEY=pk-lf-xxxxx
+LANGFUSE_SECRET_KEY=sk-lf-xxxxx
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
 ```
+
+Langfuse traces cover the RAG chat, document indexing, and chat-title generation.
+Only the user's question, the assistant's answer, and retrieval metadata are sent;
+uploaded document text is not captured. Create a project API key pair under
+**Settings > API Keys** in Langfuse.
 
 ---
 

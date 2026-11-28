@@ -1,8 +1,18 @@
-import { Controller, Post, Req, Res, Next, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Post,
+  Req,
+  Res,
+  Next,
+  UseGuards,
+  Get,
+} from '@nestjs/common';
 import type { Request, Response, NextFunction } from 'express';
 import { expressHandler } from '@genkit-ai/express';
 import { genericFlow } from './genericFlow';
 import { ClerkAuthGuard } from '../auth';
+import type { AuthenticatedRequest } from '../auth/clerk-auth.guard';
+import { propagateAttributes } from '@langfuse/tracing';
 import { UtilService } from '../shared/util.service';
 
 @Controller()
@@ -18,10 +28,15 @@ export class GenkitController {
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
-    return this.handleGeneric(req, res, next);
+    const user = (req as AuthenticatedRequest).user;
+    return user
+      ? propagateAttributes({ userId: user.id }, () =>
+          this.handleGeneric(req, res, next),
+        )
+      : this.handleGeneric(req, res, next);
   }
 
-  @Post('eval/runSuite')
+  @Get('eval')
   evalGeneric() {
     return this.utilService.runEvalSuite();
   }

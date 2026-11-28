@@ -4,6 +4,11 @@ import { PrismaClient } from '../../generated/prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg'; // Direct import
 import { openAICompatible } from '@genkit-ai/compat-oai';
 import { contextCompression, fallback } from '@genkit-ai/middleware';
+import {
+  propagateAttributes,
+  startObservation,
+  type LangfuseGeneration,
+} from '@langfuse/tracing';
 
 interface RankedDocument {
   id: string;
@@ -209,141 +214,183 @@ export const genericFlow = ai.defineFlow(
     streamSchema: modelOutputSchema,
   },
   async (input, { sendChunk }) => {
-    sendChunk({ text: '', systemInfoMessage: { text: 'Thinking 🤖' } });
-    const startTime = new Date().getTime();
-    sendChunk({
-      text: '',
-      systemInfoMessage: { text: 'Retrieving Documents' },
-    });
-    const docs = await ai.retrieve({
-      retriever: sqlRetriever,
-      query: input.message,
-      options: {
-        ...input,
-        k: 25,
+    return propagateAttributes(
+      {
+        sessionId: input.chatId,
+        tags: ['rag-chat', ...(input.isEval ? ['eval'] : [])],
+        metadata: { chatId: input.chatId, inputMessageId: input.inputMessageId },
       },
-    });
-    sendChunk({
-      text: '',
-      systemInfoMessage: {
-        text: `${docs.length} Document(s) Chunks Retrieved`,
-      },
-    });
-    const messages = !input.isEval
-      ? await prisma.message.findMany({
-          where: { chatId: input.chatId },
-        })
-      : [];
-    sendChunk({ text: '', systemInfoMessage: { text: `Preparing Context.` } });
-    sendChunk({ text: '', systemInfoMessage: { text: `Preparing Context..` } });
-    try {
-      const { stream, response } = ai.generateStream({
-        model: targetModel,
-        prompt: `You are acting as helpful assistant. Use only the context provided to answer the question. If you dont know, do not make up an answer.
-      If no context provided, ask user to upload document and check again. In answer dont say based on provided context. Just give answer
-      Question: ${input.message}`,
-        output: { schema: modelOutputSchema },
-        docs,
-        messages: messages
-          .filter((el) => !!el.content)
-          .map((el) => {
-            return {
-              content: [{ text: el.content }],
-              role: (el.role === 'USER' ? 'user' : 'model') as 'user' | 'model',
-            };
-          }),
-        use: [
-          fallback({
-            models: [fallbackModel, fallbackModel2, fallbackModel3],
-            statuses: [
-              'UNAVAILABLE',
-              'DEADLINE_EXCEEDED',
-              'RESOURCE_EXHAUSTED',
-              'ABORTED',
-              'INTERNAL',
-              'NOT_FOUND',
-              'UNIMPLEMENTED',
+      async () => {
+        const rootSpan = startObservation('chat-response', {
+          input: input.message,
+        });
+        sendChunk({ text: '', systemInfoMessage: { text: 'Thinking 🤖' } });
+        const startTime = new Date().getTime();
+        sendChunk({
+          text: '',
+          systemInfoMessage: { text: 'Retrieving Documents' },
+        });
+        const retrievalSpan = rootSpan.startObservation(
+          'retrieve-context',
+          { input: { query: input.message } },
+          { asType: 'retriever' },
+        );
+        const docs = await ai.retrieve({
+          retriever: sqlRetriever,
+          query: input.message,
+          options: {
+            ...input,
+            k: 25,
+          },
+        });
+        retrievalSpan.update({ output: { chunks: docs.length } }).end();
+        sendChunk({
+          text: '',
+          systemInfoMessage: {
+            text: `${docs.length} Document(s) Chunks Retrieved`,
+          },
+        });
+        const messages = !input.isEval
+          ? await prisma.message.findMany({
+              where: { chatId: input.chatId },
+            })
+          : [];
+        sendChunk({ text: '', systemInfoMessage: { text: `Preparing Context.` } });
+        sendChunk({ text: '', systemInfoMessage: { text: `Preparing Context..` } });
+        let generationSpan: LangfuseGeneration | undefined;
+        try {
+          generationSpan = rootSpan.startObservation(
+            'generate-answer',
+            {
+              model,
+              input: [{ role: 'user', content: input.message }],
+            },
+            { asType: 'generation' },
+          );
+          const { stream, response } = ai.generateStream({
+            model: targetModel,
+            prompt: `You are acting as helpful assistant. Use only the context provided to answer the question. If you dont know, do not make up an answer.
+          If no context provided, ask user to upload document and check again. In answer dont say based on provided context. Just give answer
+          Question: ${input.message}`,
+            output: { schema: modelOutputSchema },
+            docs,
+            messages: messages
+              .filter((el) => !!el.content)
+              .map((el) => {
+                return {
+                  content: [{ text: el.content }],
+                  role: (el.role === 'USER' ? 'user' : 'model') as 'user' | 'model',
+                };
+              }),
+            use: [
+              fallback({
+                models: [fallbackModel, fallbackModel2, fallbackModel3],
+                statuses: [
+                  'UNAVAILABLE',
+                  'DEADLINE_EXCEEDED',
+                  'RESOURCE_EXHAUSTED',
+                  'ABORTED',
+                  'INTERNAL',
+                  'NOT_FOUND',
+                  'UNIMPLEMENTED',
+                ],
+              }),
+              contextCompression({
+                maxInputTokens: 80000,
+
+                deduplicateToolResponses: {
+                  matchBy: 'name-and-input',
+                },
+
+                toolResponses: {
+                  maxChars: 2000,
+                  preserveRecent: 2,
+                },
+
+                summarize: {
+                  model: fallbackModel,
+                  preserveRecent: 6,
+                },
+
+                preserveOriginalMessages: true,
+              }),
             ],
-          }),
-          contextCompression({
-            maxInputTokens: 80000,
+          });
 
-            deduplicateToolResponses: {
-              matchBy: 'name-and-input',
+          sendChunk({
+            text: '',
+            systemInfoMessage: { text: `Analyzing the documents` },
+          });
+          for await (const chunk of stream) {
+            if (chunk.output) sendChunk(chunk.output);
+          }
+
+          const { output, usage } = await response;
+          generationSpan.update({
+            output: output?.text,
+            usageDetails: {
+              input: usage.inputTokens,
+              output: usage.outputTokens,
             },
-
-            toolResponses: {
-              maxChars: 2000,
-              preserveRecent: 2,
+          });
+          console.log(
+            'inputToken:',
+            usage.inputTokens,
+            'outputToken:',
+            usage.outputTokens,
+            input.inputMessageId,
+          );
+          if (!output) throw new Error('Failed to generate response');
+          if (!input.isEval) {
+            await prisma.message.update({
+              where: { id: input.inputMessageId },
+              data: {
+                tokenCount: usage.inputTokens,
+              },
+            });
+            await prisma.message.create({
+              data: {
+                chatId: input.chatId,
+                role: 'ASSISTANT',
+                content: output.text,
+                tokenCount: usage.outputTokens,
+              },
+            });
+          }
+          console.log(
+            'Time Elapsed:' +
+              ((new Date().getTime() - startTime) / 1000).toFixed(2) +
+              's',
+          );
+          generationSpan.end();
+          rootSpan.update({ output: output.text }).end();
+          return {
+            text: output.text,
+            systemInfoMessage: {
+              meta: {
+                inputToken: usage.inputTokens,
+                outputToken: usage.outputTokens,
+                elapsed: new Date().getTime() - startTime,
+              },
             },
+            ...(input.isEval
+              ? {
+                  retrievedDocs: Array.isArray(docs)
+                    ? docs.map((d: any) => d.text)
+                    : (docs as any).documents?.map((d: any) => d.text) || [],
+                }
+              : {}),
+          };
+        } catch (e) {
+          console.error(e);
+          const message = e instanceof Error ? e.message : String(e);
+          generationSpan
+            ?.update({ level: 'ERROR', statusMessage: message })
+            .end();
+          rootSpan.update({ level: 'ERROR', statusMessage: message }).end();
+        }
 
-            summarize: {
-              model: fallbackModel,
-              preserveRecent: 6,
-            },
-
-            preserveOriginalMessages: true,
-          }),
-        ],
-      });
-
-      sendChunk({
-        text: '',
-        systemInfoMessage: { text: `Analyzing the documents` },
-      });
-      for await (const chunk of stream) {
-        if (chunk.output) sendChunk(chunk.output);
-      }
-
-      const { output, usage } = await response;
-      console.log(
-        'inputToken:',
-        usage.inputTokens,
-        'outputToken:',
-        usage.outputTokens,
-        input.inputMessageId,
-      );
-      if (!output) throw new Error('Failed to generate response');
-      if (!input.isEval) {
-        await prisma.message.update({
-          where: { id: input.inputMessageId },
-          data: {
-            tokenCount: usage.inputTokens,
-          },
-        });
-        await prisma.message.create({
-          data: {
-            chatId: input.chatId,
-            role: 'ASSISTANT',
-            content: output.text,
-            tokenCount: usage.outputTokens,
-          },
-        });
-      }
-      console.log(
-        'Time Elapsed:' +
-          ((new Date().getTime() - startTime) / 1000).toFixed(2) +
-          's',
-      );
-      return {
-        text: output.text,
-        systemInfoMessage: {
-          meta: {
-            inputToken: usage.inputTokens,
-            outputToken: usage.outputTokens,
-            elapsed: new Date().getTime() - startTime,
-          },
-        },
-        ...(input.isEval
-          ? {
-              retrievedDocs: Array.isArray(docs)
-                ? docs.map((d: any) => d.text)
-                : (docs as any).documents?.map((d: any) => d.text) || [],
-            }
-          : {}),
-      };
-    } catch (e) {
-      console.error(e);
-    }
+      },
+    );
   },
 );
