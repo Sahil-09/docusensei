@@ -1,5 +1,5 @@
 // Import with `const Sentry = require("@sentry/nestjs");` if you are using CJS
-import { config } from 'dotenv';
+import { existsSync } from 'fs';
 import { resolve } from 'path';
 import * as Sentry from '@sentry/nestjs';
 import { NodeSDK } from '@opentelemetry/sdk-node';
@@ -7,8 +7,13 @@ import { isLangfuseSpan, LangfuseSpanProcessor } from '@langfuse/otel';
 import { disableGenkitOTelInitialization } from 'genkit/tracing';
 
 // Works both from apps/backend/src (dev) and dist/apps/backend (compiled).
-config({ path: resolve(__dirname, '../../../.env') });
-config({ path: resolve(__dirname, '../../../apps/backend/.env') });
+// Railway injects env vars directly, so absent .env files are fine in production.
+for (const path of [
+  resolve(__dirname, '../../../.env'),
+  resolve(__dirname, '../../../apps/backend/.env'),
+]) {
+  if (existsSync(path)) process.loadEnvFile(path);
+}
 
 // Genkit's default telemetry would claim the global provider and attach full
 // prompt payloads (including uploaded documents) to spans. Tracing is added
