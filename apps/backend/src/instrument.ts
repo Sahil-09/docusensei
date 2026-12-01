@@ -21,7 +21,7 @@ for (const path of [
 disableGenkitOTelInitialization();
 
 Sentry.init({
-  dsn: 'https://e40fd97c9769a7440fdff666ed4180f1@o4511767388880896.ingest.de.sentry.io/4511773900079184',
+  dsn: process.env.SENTRY_DSN,
   environment: process.env.NODE_ENV || 'development',
   skipOpenTelemetrySetup: true,
   dataCollection: {
