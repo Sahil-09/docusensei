@@ -1,12 +1,4 @@
 import * as Sentry from '@sentry/nextjs';
-import { resolve } from 'path';
-import { existsSync } from 'fs';
-for (const path of [
-  resolve(__dirname, '../../../.env'),
-  resolve(__dirname, '../../../apps/frontend/.env'),
-]) {
-  if (existsSync(path)) process.loadEnvFile(path);
-}
 
 Sentry.init({
   dsn: process.env.NEXT_PUBLIC_SENTRY_DSN,
